@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 from datetime import datetime
-import os, json
+import os, json, hmac
 from io import BytesIO
 
 # ─── PAGE CONFIG ───────────────────────────────────────────────────────────────
@@ -29,18 +29,106 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# ─── ATTENDANCE FILE ───────────────────────────────────────────────────────────
-ATT_FILE = "attendance_data.json"
+# ─── PASSWORD LOGIN ────────────────────────────────────────────────────────────
+# Password is read from Streamlit "Secrets" (key: app_password).
+# If no password is set (e.g. running locally), the login screen is skipped.
+def check_password():
+    try:
+        real_pw = st.secrets["app_password"]
+    except Exception:
+        return True
+    if st.session_state.get("auth_ok"):
+        return True
+    st.title("🔒 Al Shaheed Academy")
+    st.caption("Please enter the password to continue")
+    entered = st.text_input("Password", type="password")
+    if st.button("Login", type="primary"):
+        if hmac.compare_digest(entered, str(real_pw)):
+            st.session_state["auth_ok"] = True
+            st.rerun()
+        else:
+            st.error("❌ Wrong password")
+    return False
 
-def load_att():
+if not check_password():
+    st.stop()
+
+# ─── ATTENDANCE STORAGE (Google Sheets online, JSON file locally) ──────────────
+ATT_FILE  = "attendance_data.json"   # used only when running locally
+SHEET_TAB = "Attendance"             # tab name inside your Google Sheet
+TOTAL_CLS = 10
+
+def _use_sheets():
+    try:
+        return "gcp_service_account" in st.secrets and "sheet_id" in st.secrets
+    except Exception:
+        return False
+
+@st.cache_resource
+def get_worksheet():
+    import gspread
+    from google.oauth2.service_account import Credentials
+    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+    creds = Credentials.from_service_account_info(
+        dict(st.secrets["gcp_service_account"]), scopes=scopes)
+    client = gspread.authorize(creds)
+    sh = client.open_by_key(st.secrets["sheet_id"])
+    try:
+        ws = sh.worksheet(SHEET_TAB)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=SHEET_TAB, rows=1000, cols=TOTAL_CLS + 2)
+    return ws
+
+def _read_sheet():
+    rows = get_worksheet().get_all_values()
+    data = {}
+    for r in rows[1:]:
+        if len(r) < 2 or not r[0] or not r[1]:
+            continue
+        vals = (r[2:] + [""] * TOTAL_CLS)[:TOTAL_CLS]
+        data.setdefault(r[0], {})[r[1]] = vals
+    return data
+
+def _write_sheet(data):
+    header = ["Batch", "Student Name"] + [f"Class {i}" for i in range(1, TOTAL_CLS + 1)]
+    rows = [header]
+    for batch, studs in data.items():
+        for name, vals in studs.items():
+            rows.append([batch, name] + (list(vals) + [""] * TOTAL_CLS)[:TOTAL_CLS])
+    ws = get_worksheet()
+    ws.clear()
+    ws.update(range_name="A1", values=rows)
+
+def _read_json():
     if os.path.exists(ATT_FILE):
         with open(ATT_FILE) as f:
             return json.load(f)
     return {}
 
-def save_att(data):
+def _write_json(data):
     with open(ATT_FILE, "w") as f:
         json.dump(data, f, indent=2)
+
+def load_att():
+    # Read once per session (saves Google API calls); refreshed after each save
+    if "att_cache" not in st.session_state:
+        try:
+            st.session_state["att_cache"] = _read_sheet() if _use_sheets() else _read_json()
+        except Exception as e:
+            st.error(f"Could not load attendance from Google Sheets: {e}")
+            st.stop()
+    return st.session_state["att_cache"]
+
+def save_att(data):
+    try:
+        if _use_sheets():
+            _write_sheet(data)
+        else:
+            _write_json(data)
+        st.session_state["att_cache"] = data
+    except Exception as e:
+        st.error(f"Could not save attendance: {e}")
+        st.stop()
 
 # ─── NORMALIZATION ─────────────────────────────────────────────────────────────
 def norm_academic(v):
@@ -280,7 +368,6 @@ with tab2:
 
     top1, top2 = st.columns([2,3])
     sel_batch  = top1.selectbox("Select Batch", batch_labels)
-    TOTAL_CLS  = 10
     cls_labels = [f"Class {i}" for i in range(1, TOTAL_CLS+1)]
 
     # Column hide/show
