@@ -65,14 +65,19 @@ def _use_sheets():
         return False
 
 @st.cache_resource
-def get_worksheet():
+def get_spreadsheet():
     import gspread
     from google.oauth2.service_account import Credentials
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
     creds = Credentials.from_service_account_info(
         dict(st.secrets["gcp_service_account"]), scopes=scopes)
     client = gspread.authorize(creds)
-    sh = client.open_by_key(st.secrets["sheet_id"])
+    return client.open_by_key(st.secrets["sheet_id"])
+
+@st.cache_resource
+def get_worksheet():
+    import gspread
+    sh = get_spreadsheet()
     try:
         ws = sh.worksheet(SHEET_TAB)
     except gspread.WorksheetNotFound:
@@ -213,19 +218,55 @@ st.sidebar.title("🎓 UPLOAD EXCEL FILE")
 st.sidebar.markdown("---")
 st.sidebar.subheader("📂 Batch Files Upload")
 pbi_up = st.sidebar.file_uploader("Power BI Batch",  type=["xlsx","xls"], key="pbi")
-eng_up = st.sidebar.file_uploader("English Batch",   type=["xlsx","xls"], key="eng")
-cnv_up = st.sidebar.file_uploader("Canva Batch",     type=["xlsx","xls"], key="cnv")
+ger_up = st.sidebar.file_uploader("German Batch",    type=["xlsx","xls"], key="ger")
+vid_up = st.sidebar.file_uploader("Video Editing Batch", type=["xlsx","xls"], key="vid")
+dan_up = st.sidebar.file_uploader("Data Analysis Batch", type=["xlsx","xls"], key="dan")
 st.sidebar.markdown("---")
 st.sidebar.caption("Upload your excel file here")
 
+@st.cache_data(ttl=300, show_spinner=False)
+def load_batch_tab(tab_name):
+    """Read a batch's student data from its tab in the Google Sheet."""
+    import gspread
+    try:
+        ws = get_spreadsheet().worksheet(tab_name)
+    except gspread.WorksheetNotFound:
+        return None
+    rows = ws.get_all_values()
+    if len(rows) < 2:
+        return None
+    header = [h.strip() for h in rows[0]]
+    df = pd.DataFrame(rows[1:], columns=header)
+    df = df.loc[:, [c != "" for c in df.columns]]      # drop columns with no heading
+    df = df[(df != "").any(axis=1)]                     # drop fully empty rows
+    return df.reset_index(drop=True)
+
+if _use_sheets():
+    if st.sidebar.button("🔄 Refresh data from Google Sheet"):
+        load_batch_tab.clear()
+        st.rerun()
+
+# Tab names in the Google Sheet must match these batch names exactly
+uploads = {"Power BI": pbi_up, "German": ger_up, "Video Editing": vid_up,
+           "Data Analysis": dan_up}
+
 dfs, batch_labels = [], []
-for up, label in [(pbi_up,"Power BI"),(eng_up,"English"),(cnv_up,"Canva")]:
-    if up:
-        dfs.append(preprocess(load_excel(up.read()), label))
+for label, up in uploads.items():
+    raw = None
+    if up:                                   # an uploaded file wins (backup option)
+        raw = load_excel(up.read())
+    elif _use_sheets():                      # otherwise read the Google Sheet tab
+        try:
+            raw = load_batch_tab(label)
+        except Exception as e:
+            st.sidebar.error(f"Could not read '{label}' tab: {e}")
+    if raw is not None and len(raw) > 0:
+        dfs.append(preprocess(raw, label))
         batch_labels.append(label)
 
 if not dfs:
-    st.warning("⬆️ Upload any batch file from sidebar")
+    st.warning("No student data found. Add batch tabs (Power BI, German, Video Editing, Data Analysis) "
+               "to your Google Sheet, or upload a file from the sidebar.")
     st.stop()
 
 df_all = pd.concat(dfs, ignore_index=True)
